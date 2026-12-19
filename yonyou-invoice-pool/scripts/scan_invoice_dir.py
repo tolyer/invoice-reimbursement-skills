@@ -6,6 +6,9 @@ scan_invoice_dir.py —— 解析结构化发票目录，生成《票袋录入�
 目录约定（由 invoice-organizer skill 归档产出）：
 
     发票目录-<行程区间>/
+    ├── 00-打印版/                    ← 00 编号 = 打印版，**显式忽略，绝不上传**
+    │   ├── 00-归档清单.pdf
+    │   └── 01-飞机-HKD2873.00.pdf …
     ├── 01-飞机含专车-HKD2873.00/
     │   ├── ★票据本体/QQ邮箱-机票订单确认¥2484.pdf
     │   └── ☆附件/01-...png  02-...pdf ...
@@ -24,6 +27,8 @@ scan_invoice_dir.py —— 解析结构化发票目录，生成《票袋录入�
 
 设计原则：
     - 只读取，绝不移动/重命名/删除任何原始文件。
+    - `00-打印版/`（或任何 00 编号/含「打印版」的目录）一律显式忽略，并在计划里回显 ignored_dirs。
+    - 行目录必须含 `★票据本体/` 或 `☆附件/` 之一才认定为报销行，否则列入 skipped_dirs 告警。
     - 能从文件名推导的字段才推导；日期、发生地、备注一律留空标 TODO，
       交由台账或用户确认，绝不臆测。
 """
@@ -38,6 +43,11 @@ import sys
 
 # 行目录名： 01-飞机含专车-HKD2873.00
 ROW_DIR_RE = re.compile(r"^(\d{1,2})[-–](.+?)[-–]HKD([\d,]+(?:\.\d{1,2})?)\s*$")
+
+# 00 编号目录 = 打印版（仅供打印，绝不上传平台）
+# 判定：00 开头且后面是连接符/结束（00-打印版 / 00_打印版 / 00 打印版），或名字里带「打印版」
+# 见 references/目录解析与字段口径.md 第一节「忽略规则」
+PRINT_DIR_RE = re.compile(r"^00(?:$|[\s\-–_])|打印版")
 
 VOUCHER_DIR_MARK = "★票据本体"
 ATTACH_DIR_MARK = "☆附件"
@@ -128,6 +138,17 @@ def list_files(path):
     return out
 
 
+def count_files(path):
+    """递归统计目录下的文件数（忽略隐藏文件），仅用于忽略项的汇报。"""
+    n = 0
+    if not os.path.isdir(path):
+        return 0
+    for cur, dirs, files in os.walk(path):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        n += sum(1 for f in files if not f.startswith("."))
+    return n
+
+
 # 台账识别：强匹配 = 文件名含 台账/ledger/核验；弱匹配 = 含 清单/归档/汇总/明细/报销材料
 # ⚠️ 实测（2026-10-04）：0920~0930 目录的台账叫「归档清单.md」，只认「台账」会整份漏检，
 # 导致日期/发生地/备注四项人工字段全部靠人工读。补弱匹配，但标为「候选」需人确认。
@@ -167,9 +188,15 @@ def scan(root):
         raise SystemExit(f"[错误] 目录不存在: {root}")
 
     rows = []
+    ignored, skipped = [], []
     for entry in sorted(os.listdir(root)):
         full = os.path.join(root, entry)
         if entry.startswith(".") or not os.path.isdir(full):
+            continue
+        if PRINT_DIR_RE.search(entry):
+            # 00-打印版/ 等：显式忽略，绝不纳入行清单、绝不上传（哪怕名字里带 HKD）
+            ignored.append({"name": entry, "file_count": count_files(full),
+                            "reason": "编号为 00 或名称含「打印版」，不上传平台"})
             continue
         m = ROW_DIR_RE.match(entry)
         if not m:
@@ -179,30 +206,33 @@ def scan(root):
         hkd = float(amount.replace(",", ""))
 
         voucher_files, attach_files = [], []
+        sub_dirs = []
         for sub in sorted(os.listdir(full)):
             subpath = os.path.join(full, sub)
             if not os.path.isdir(subpath):
                 continue
+            sub_dirs.append(sub)
             if VOUCHER_DIR_MARK in sub:
                 voucher_files = list_files(subpath)
             elif ATTACH_DIR_MARK in sub:
                 attach_files = list_files(subpath)
+        if not any(VOUCHER_DIR_MARK in s or ATTACH_DIR_MARK in s for s in sub_dirs):
+            # 名字像行目录但没有任何有效子目录：不当作报销行，列出告警让人确认
+            skipped.append({"name": entry,
+                            "reason": "无 ★票据本体/ 与 ☆附件/ 子目录，未认定为报销行"})
+            continue
 
         bill_type, consume_type = detect_consume_type(desc)
-        # v2.3.0 起，补助逐日台账 txt 是补助行的票据本体；其他 txt/md 仍按说明文件处理。
-        subsidy_txt = [
-            f for f in voucher_files
-            if f["ext"] == ".txt" and "补助逐日台账" in f["name"] and consume_type == "补助"
-        ]
-        subsidy_txt_names = {f["name"] for f in subsidy_txt}
-        real_vouchers = [
-            f for f in voucher_files
-            if f["ext"] not in (".txt", ".md") or f["name"] in subsidy_txt_names
-        ]
-        note_only = [
-            f for f in voucher_files
-            if f["ext"] in (".txt", ".md") and f["name"] not in subsidy_txt_names
-        ]
+        # 补助逐日台账是票据本体；其他文本按旧版占位或说明文件处理。
+        real_vouchers, note_only = [], []
+        for f in voucher_files:
+            is_subsidy_voucher = (
+                consume_type == "补助" and f["ext"] == ".txt" and "补助逐日台账" in f["name"]
+            )
+            if f["ext"] not in (".txt", ".md") or is_subsidy_voucher:
+                real_vouchers.append(f)
+            else:
+                note_only.append(f)
         all_names = [f["name"] for f in real_vouchers + attach_files]
         currency, currency_hit = detect_currency(all_names)
         rate_cur, rate_val, rate_file = detect_rate([f["name"] for f in attach_files])
@@ -262,6 +292,8 @@ def scan(root):
         "attachment_count": sum(len(r["attachments"]) for r in rows),
         "ledger_files": ledger_strong,
         "ledger_candidates": ledger_weak,
+        "ignored_dirs": ignored,
+        "skipped_dirs": skipped,
         "rows": rows,
     }
 
@@ -282,6 +314,10 @@ def render_md(plan):
         L.append("- ⚠️ 疑似台账（文件名不含「台账/核验」，**需人工确认**后再当字段来源）：")
         for p in plan["ledger_candidates"]:
             L.append(f"  - `{p}`")
+    for ig in plan.get("ignored_dirs", []):
+        L.append(f"- ✅ 已忽略 `{ig['name']}/`（{ig['reason']}；内含 {ig['file_count']} 个文件，**不上传**）")
+    for sk in plan.get("skipped_dirs", []):
+        L.append(f"- ⚠️ 已跳过 `{sk['name']}/`（{sk['reason']}）——若非预期请人工确认")
     L.append("")
     L.append("## 一、逐行录入清单\n")
     L.append("| # | 目录 | 账单类型 | 消费类型 | 开票日期 | 发生日期 | 含税金额(HKD) | 原币 | 汇率 | 发生地 | 备注 |")

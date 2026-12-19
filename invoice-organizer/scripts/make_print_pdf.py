@@ -163,6 +163,87 @@ def load_record_notes(md_path):
     return notes
 
 
+def load_record_dates(md_path):
+    """从 归档清单.md 逐行明细提取每条记录的「发生日期（平台录入值）」。
+
+    优先读新模板「发生日期（平台录入值）YYYY-MM-DD」，兼容旧模板「发生日期 YYYY-MM-DD」；
+    范围型只取行内第一个日期（与平台单值字段一致）。返回 {编号: 'YYYY-MM-DD'}。
+    """
+    dates = {}
+    if not os.path.exists(md_path):
+        return dates
+    cur = None
+    in_detail = False
+    for raw in open(md_path, encoding="utf-8-sig"):
+        line = raw.rstrip("\n").strip()
+        if line.startswith("## "):
+            in_detail = "逐行明细" in line
+            cur = None
+            continue
+        if not in_detail:
+            continue
+        m = re.match(r"^###\s+(\d{2})\b", line)
+        if m:
+            cur = m.group(1)
+            continue
+        if cur and cur not in dates and "发生日期" in line:
+            m = re.search(r"发生日期(?:（平台录入值）|\(平台录入值\))?[^\d]{0,8}(\d{4}-\d{2}-\d{2})", line)
+            if m:
+                dates[cur] = m.group(1)
+    return dates
+
+
+def record_type_rank(dname):
+    """同一天内的业务次序（2026-12-19 规则）：飞机(含改签)→住宿→用车→滴滴→Grab→补助。"""
+    s = re.sub(r"^\d{2}-", "", dname)
+    if any(word in s for word in ("飞机", "机票", "航班", "航空", "改签")):
+        return 0
+    if "住宿" in s or "酒店" in s:
+        return 1
+    if "滴滴" in s:
+        return 3
+    if "grab" in s.lower():
+        return 4
+    if "补助" in s:
+        return 5
+    if any(word in s for word in ("用车", "专车", "接机", "送机", "网约车", "打车")):
+        return 2
+    return 6
+
+
+def check_numbering_order(records, dates):
+    """校验 NN- 编号是否按「发生日期（平台录入值）」升序、同日按业务次序。
+
+    只打印提示、不阻断、不改文件；旧归档没有平台日期字段时跳过。
+    """
+    if not dates:
+        print("编号校验：归档清单缺少「发生日期」字段，跳过（旧归档按原编号原样输出）")
+        return
+    problems = []
+    nums = [num for num, _, _ in records]
+    expected = [f"{i:02d}" for i in range(1, len(records) + 1)]
+    if nums != expected:
+        problems.append(f"编号不连续/不从 01 起：{nums}")
+    missing = [n for n, _, _ in records if n not in dates]
+    if missing:
+        problems.append(f"缺少「发生日期（平台录入值）」：{', '.join(missing)}")
+    keys = []
+    for num, dname, _ in records:
+        if num in dates:
+            keys.append((num, dates[num], record_type_rank(dname), dname))
+    for a, b in zip(keys, keys[1:]):
+        if (b[1], b[2]) < (a[1], a[2]):
+            problems.append(
+                f"第 {a[0]} 条({a[3]}, {a[1]}) 应排在第 {b[0]} 条({b[3]}, {b[1]}) 之后（发生日期/同日业务次序不符）"
+            )
+    if problems:
+        print("⚠️ 编号校验：发现与「发生日期升序」规则不符（原样输出，未改动文件）：")
+        for p in problems:
+            print(f"   - {p}")
+    else:
+        print("✅ 编号校验：编号连续，且与发生日期升序/同日业务次序一致")
+
+
 def parse_inline(text, base_bold=False):
     """把 markdown 行内语法解析为 [(text, {'bold':…, 'code':…})]。"""
     text = clean_text(text)
@@ -1200,6 +1281,8 @@ def main():
         if not any(("票据本体" in x or "附件" in x) and os.path.isdir(os.path.join(full, x)) for x in os.listdir(full)):
             continue
         records.append((m.group(1), d, full))
+    records.sort(key=lambda x: x[0])
+    check_numbering_order(records, load_record_dates(md_path))
     total_records = len(records)
 
     for num, dname, full in records:
